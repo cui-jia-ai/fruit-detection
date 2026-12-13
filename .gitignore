@@ -1,0 +1,17 @@
+# 训练产物
+models/
+model/
+*.pth
+training_history.png
+prediction_*.png
+
+# 数据集（爬虫下载 + 划分结果）
+fruit_images/
+fruit_images_split/
+
+# 账号文件（含明文密码）
+user_info.txt
+
+# Python 缓存
+__pycache__/
+*.pyc
