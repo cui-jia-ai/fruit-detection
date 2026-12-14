@@ -4,6 +4,7 @@
 运行：python train_cnn.py
 输出：models/fruit_classification_model.pth、training_history.png、prediction_<类别>.png
 """
+import argparse
 import copy
 import os
 import random
@@ -21,23 +22,35 @@ from torch.utils.data import DataLoader, Dataset
 from torchvision import datasets, transforms
 from tqdm import tqdm
 
+from model_zoo import (
+    INPUT_SIZES, MEAN, MODEL_LABELS, MODEL_NAMES, STD,
+    FruitCNN, build_model, input_size, model_path, resnet50_path,
+)
+
 DATA_ROOT = "./fruit_images_split"
 TRAIN_DIR = os.path.join(DATA_ROOT, "train")
 TEST_DIR = os.path.join(DATA_ROOT, "test")
 MODEL_DIR = "./models"
-MODEL_PATH = os.path.join(MODEL_DIR, "fruit_classification_model.pth")
+
+DEFAULT_MODEL = "cnn"
+# 保留旧常量：步骤六的蒸馏脚本仍按自建 CNN 的权重路径导入
+MODEL_PATH = model_path(DEFAULT_MODEL)
 HISTORY_PATH = "training_history.png"
 
-IMG_SIZE = 128
+# 输入尺寸按模型决定（cnn 128 / resnet18、alexnet 224），main() 会按 --model 覆盖
+IMG_SIZE = INPUT_SIZES[DEFAULT_MODEL]
 BATCH_SIZE = 16
-EPOCHS = 30
-LR = 0.001
 WEIGHT_DECAY = 1e-4
 SEED = 42
 
-# 训练/推理必须使用完全一致的归一化参数
-MEAN = [0.485, 0.456, 0.406]
-STD = [0.229, 0.224, 0.225]
+# 预训练模型收敛快，轮次更少、学习率更低，避免把预训练特征冲掉
+DEFAULT_EPOCHS = {"cnn": 30, "resnet18": 10, "alexnet": 10, "resnet50": 10}
+DEFAULT_LR = {"cnn": 0.001, "resnet18": 0.0005, "alexnet": 0.0005, "resnet50": 0.0005}
+# ResNet50 从零训练（无预训练）需要更多轮次、稍高学习率才能收敛
+RESNET50_SCRATCH_EPOCHS = 20
+RESNET50_SCRATCH_LR = 0.001
+EPOCHS = DEFAULT_EPOCHS[DEFAULT_MODEL]
+LR = DEFAULT_LR[DEFAULT_MODEL]
 
 
 def custom_image_loader(path):
@@ -88,29 +101,11 @@ class SafeImageFolder(Dataset):
         return self.transform(image), target
 
 
-class FruitCNN(nn.Module):
-    def __init__(self, num_classes):
-        super().__init__()
-        self.features = nn.Sequential(
-            nn.Conv2d(3, 32, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
-            nn.Conv2d(32, 64, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
-            nn.Conv2d(64, 128, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
-            nn.Conv2d(128, 128, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
-        )
-        self.classifier = nn.Sequential(
-            nn.Flatten(),
-            nn.Dropout(0.5),
-            nn.Linear(128 * 8 * 8, 256),
-            nn.ReLU(),
-            nn.Dropout(0.5),
-            nn.Linear(256, num_classes),
-        )
-
-    def forward(self, x):
-        return self.classifier(self.features(x))
+# 自建 CNN（FruitCNN）、ResNet18、AlexNet 三种模型统一放在 model_zoo.py 中构建，
+# 这里直接复用，保证「训练时」与「界面加载权重时」的模型结构完全一致。
 
 
-def build_loaders():
+def build_loaders(batch_size=BATCH_SIZE):
     if not os.path.isdir(TRAIN_DIR) or not os.path.isdir(TEST_DIR):
         print(f"错误：未找到划分后的数据集目录 {DATA_ROOT}")
         print("请先运行 python split_data.py")
@@ -152,8 +147,8 @@ def build_loaders():
         print("错误：清洗后没有可用图片，请检查 fruit_images_split 目录")
         sys.exit(1)
 
-    train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=0)
-    test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, num_workers=0)
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=0)
+    test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False, num_workers=0)
 
     print(f"类别（{len(class_names)} 类）：{class_names}")
     print(f"训练集 {len(train_dataset)} 张 | 测试集 {len(test_dataset)} 张")
@@ -184,7 +179,7 @@ def run_epoch(model, loader, criterion, device, optimizer=None, desc=""):
     return total_loss / total, correct / total
 
 
-def save_history_plot(history):
+def save_history_plot(history, path=HISTORY_PATH):
     try:
         plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "DejaVu Sans"]
         plt.rcParams["axes.unicode_minus"] = False
@@ -207,9 +202,9 @@ def save_history_plot(history):
         axes[1].grid(alpha=0.3)
 
         fig.tight_layout()
-        fig.savefig(HISTORY_PATH, dpi=150, bbox_inches="tight")
+        fig.savefig(path, dpi=150, bbox_inches="tight")
         plt.close(fig)
-        print(f"训练曲线已保存：{HISTORY_PATH}")
+        print(f"训练曲线已保存：{path}")
     except Exception as e:
         print(f"绘制训练曲线失败：{e}")
         print("Epoch | 训练准确率 | 测试准确率 | 训练损失 | 测试损失")
@@ -219,8 +214,8 @@ def save_history_plot(history):
                   f"{history['test_loss'][i]:.4f}")
 
 
-def save_prediction_example(model, device, class_names, test_dataset):
-    """从测试集取一张图做预测并保存可视化结果。"""
+def save_prediction_example(model, device, class_names, test_dataset, tag=""):
+    """从测试集取一张图做预测并保存可视化结果；tag 用于区分不同训练方式的输出文件名。"""
     if len(test_dataset) == 0:
         return
     image, label = test_dataset[0]
@@ -245,43 +240,93 @@ def save_prediction_example(model, device, class_names, test_dataset):
         ax.set_title(f"预测：{pred_name} {confidence.item() * 100:.2f}%\n真实：{true_name}")
         ax.axis("off")
         fig.tight_layout()
-        fig.savefig(f"prediction_{pred_name}.png", dpi=150, bbox_inches="tight")
+        out_path = f"prediction_{pred_name}.png" if not tag else f"prediction_{tag}_{pred_name}.png"
+        fig.savefig(out_path, dpi=150, bbox_inches="tight")
         plt.close(fig)
-        print(f"示例预测：{pred_name}（{confidence.item() * 100:.2f}%），已保存 prediction_{pred_name}.png")
+        print(f"示例预测：{pred_name}（{confidence.item() * 100:.2f}%），已保存 {out_path}")
     except Exception as e:
         print(f"保存示例预测图失败：{e}")
 
 
+def parse_args():
+    parser = argparse.ArgumentParser(description="训练水果分类模型（自建 CNN / ResNet18 / AlexNet / ResNet50）")
+    parser.add_argument("--model", default=DEFAULT_MODEL, choices=MODEL_NAMES,
+                        help="选择模型：cnn（默认）/ resnet18 / alexnet / resnet50")
+    parser.add_argument("--epochs", type=int, default=None, help="训练轮次，不填则用该模型的默认值")
+    parser.add_argument("--batch-size", type=int, default=BATCH_SIZE, help="批大小")
+    parser.add_argument("--lr", type=float, default=None, help="学习率，不填则用该模型的默认值")
+    parser.add_argument("--no-pretrained", action="store_true",
+                        help="不使用 ImageNet 预训练权重（对 resnet50 即「从零训练」；对其它模型默认也无预训练）")
+    return parser.parse_args()
+
+
 def main():
+    global IMG_SIZE, HISTORY_PATH
+
+    args = parse_args()
+    model_name = args.model
+    IMG_SIZE = input_size(model_name)                      # 按模型切换输入尺寸
+    # 只有 ImageNet 预训练模型才有预训练权重可加载；--no-pretrained 强制随机初始化
+    pretrained = model_name != DEFAULT_MODEL and not args.no_pretrained
+
+    # ResNet50 的「从零训练」与「预训练微调」存到不同文件，方便对比
+    if model_name == "resnet50":
+        default_epochs = RESNET50_SCRATCH_EPOCHS if not pretrained else DEFAULT_EPOCHS[model_name]
+        default_lr = RESNET50_SCRATCH_LR if not pretrained else DEFAULT_LR[model_name]
+        save_path = resnet50_path(pretrained)
+        run_tag = f"resnet50_{'pretrained' if pretrained else 'scratch'}"
+    else:
+        default_epochs = DEFAULT_EPOCHS[model_name]
+        default_lr = DEFAULT_LR[model_name]
+        save_path = model_path(model_name)
+        run_tag = "" if model_name == DEFAULT_MODEL else model_name
+
+    epochs = args.epochs or default_epochs
+    lr = args.lr or default_lr
+    HISTORY_PATH = "training_history.png" if not run_tag else f"training_history_{run_tag}.png"
+
     random.seed(SEED)
     torch.manual_seed(SEED)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"使用计算设备：{device}")
+    print(f"模型：{MODEL_LABELS[model_name]}（{model_name}）　"
+          f"训练方式：{'ImageNet 预训练微调' if pretrained else '随机初始化从零训练'}　"
+          f"输入尺寸：{IMG_SIZE}×{IMG_SIZE}　轮次：{epochs}　学习率：{lr}")
 
-    train_loader, test_loader, class_names, test_dataset = build_loaders()
+    train_loader, test_loader, class_names, test_dataset = build_loaders(args.batch_size)
 
-    model = FruitCNN(num_classes=len(class_names)).to(device)
+    if pretrained:
+        try:
+            model = build_model(model_name, len(class_names), pretrained=True)
+            print("已加载 ImageNet 预训练权重（微调模式）")
+        except Exception as e:
+            print(f"预训练权重加载失败（{e}），改为随机初始化训练")
+            pretrained = False
+            model = build_model(model_name, len(class_names), pretrained=False)
+    else:
+        model = build_model(model_name, len(class_names), pretrained=False)
+    model = model.to(device)
     print("模型结构：")
     print(model)
 
     criterion = nn.CrossEntropyLoss()
-    optimizer = optim.Adam(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
-    # 后期学习率减半，让训练更稳定
-    scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=10, gamma=0.5)
+    optimizer = optim.Adam(model.parameters(), lr=lr, weight_decay=WEIGHT_DECAY)
+    # 训练到中后期学习率减半，让收敛更稳定
+    scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=max(3, epochs // 3), gamma=0.5)
 
     history = {"train_loss": [], "train_acc": [], "test_loss": [], "test_acc": []}
     best_acc = 0.0
     best_state = copy.deepcopy(model.state_dict())
     print("开始训练模型...")
-    for epoch in range(EPOCHS):
+    for epoch in range(epochs):
         train_loss, train_acc = run_epoch(
             model, train_loader, criterion, device, optimizer,
-            desc=f"Epoch {epoch + 1}/{EPOCHS} [Train]",
+            desc=f"Epoch {epoch + 1}/{epochs} [Train]",
         )
         test_loss, test_acc = run_epoch(
             model, test_loader, criterion, device,
-            desc=f"Epoch {epoch + 1}/{EPOCHS} [Test]",
+            desc=f"Epoch {epoch + 1}/{epochs} [Test]",
         )
         scheduler.step()
         history["train_loss"].append(train_loss)
@@ -305,17 +350,19 @@ def main():
     torch.save({
         "model_state_dict": best_state,
         "optimizer_state_dict": optimizer.state_dict(),
+        "model_name": model_name,   # 界面据此选择正确的网络结构
         "class_names": class_names,
         "final_accuracy": final_acc,
         "best_accuracy": best_acc,
-        "epochs": EPOCHS,
+        "epochs": epochs,
         "img_size": IMG_SIZE,
+        "pretrained": pretrained,
         "history": history,
-    }, MODEL_PATH)
-    print(f"模型已保存为：{MODEL_PATH}")
+    }, save_path)
+    print(f"模型已保存为：{save_path}")
 
-    save_history_plot(history)
-    save_prediction_example(model, device, class_names, test_dataset)
+    save_history_plot(history, HISTORY_PATH)
+    save_prediction_example(model, device, class_names, test_dataset, run_tag)
 
 
 if __name__ == "__main__":

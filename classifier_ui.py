@@ -7,20 +7,31 @@
 import os
 import re
 import tkinter as tk
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
 
 import torch
-import torch.nn as nn
 from PIL import Image, ImageTk
 from torchvision import transforms
 
-MODEL_PATH = "./models/fruit_classification_model.pth"
+from model_zoo import (
+    MEAN, STD, build_model, input_size, normalize_name,
+    KEY_TO_LABEL, KEY_TO_PATH, LABEL_TO_KEY, UI_LABELS,
+)
+
+MODEL_PATH = KEY_TO_PATH["cnn"]
 USER_FILE = "user_info.txt"
-IMG_SIZE = 128
-MEAN = [0.485, 0.456, 0.406]
-STD = [0.229, 0.224, 0.225]
+IMG_SIZE = input_size("cnn")
 DEFAULT_USERS = {"admin": "123456", "user": "123456"}
 FALLBACK_CLASSES = ["桃子", "苹果", "荔枝", "香蕉"]
+
+
+def key_for_path(path):
+    """根据权重文件路径反查模型条目 key（区分 ResNet50 的两种训练方式）。"""
+    norm = os.path.normpath(path or "")
+    for key, p in KEY_TO_PATH.items():
+        if os.path.normpath(p) == norm:
+            return key
+    return "cnn"
 
 
 def center_window(window, width, height):
@@ -32,36 +43,19 @@ def center_window(window, width, height):
     y = max((screen_h - height) // 3, 0)
     window.geometry(f"{width}x{height}+{x}+{y}")
 
-# 推理预处理必须与训练时的测试集预处理完全一致
-PREDICT_TRANSFORM = transforms.Compose([
-    transforms.Resize((IMG_SIZE, IMG_SIZE)),
-    transforms.ToTensor(),
-    transforms.Normalize(mean=MEAN, std=STD),
-])
+# 推理预处理必须与训练时的测试集预处理完全一致，输入尺寸随模型变化
+def build_transform(img_size=IMG_SIZE):
+    return transforms.Compose([
+        transforms.Resize((img_size, img_size)),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=MEAN, std=STD),
+    ])
 
 
-class FruitCNN(nn.Module):
-    """与 train_cnn.py 完全一致，否则加载权重会 size mismatch。"""
+PREDICT_TRANSFORM = build_transform(IMG_SIZE)  # 兼容旧调用，实际推理按模型尺寸现取
 
-    def __init__(self, num_classes):
-        super().__init__()
-        self.features = nn.Sequential(
-            nn.Conv2d(3, 32, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
-            nn.Conv2d(32, 64, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
-            nn.Conv2d(64, 128, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
-            nn.Conv2d(128, 128, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
-        )
-        self.classifier = nn.Sequential(
-            nn.Flatten(),
-            nn.Dropout(0.5),
-            nn.Linear(128 * 8 * 8, 256),
-            nn.ReLU(),
-            nn.Dropout(0.5),
-            nn.Linear(256, num_classes),
-        )
 
-    def forward(self, x):
-        return self.classifier(self.features(x))
+# 自建 CNN / ResNet18 / AlexNet 的结构统一由 model_zoo.build_model 构建
 
 
 def load_users(path=USER_FILE):
@@ -85,10 +79,16 @@ def load_users(path=USER_FILE):
     return users or dict(DEFAULT_USERS)
 
 
-def load_model(model_path=MODEL_PATH):
-    """返回 (model, device, class_names, info, error_message)。"""
+def load_model(model_path=None, model_name=None):
+    """返回 (model, device, class_names, info, error_message)。
+
+    model_name 不传时读取 checkpoint 里记录的网络结构名；
+    旧权重没有这个字段，按自建 CNN 处理。
+    """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    info = {"path": model_path, "accuracy": None, "epochs": None, "img_size": IMG_SIZE}
+    model_path = model_path or MODEL_PATH
+    info = {"path": model_path, "accuracy": None, "epochs": None,
+            "img_size": IMG_SIZE, "model_name": normalize_name(model_name)}
 
     def fail(message):
         return None, device, list(FALLBACK_CLASSES), info, message
@@ -110,18 +110,15 @@ def load_model(model_path=MODEL_PATH):
     if not class_names:
         return fail("模型文件缺少类别信息 class_names，请重新训练")
 
+    # 网络结构与输入尺寸都从 checkpoint 读取，界面不必写死某一种模型
+    info["model_name"] = normalize_name(checkpoint.get("model_name", model_name))
+    info["img_size"] = checkpoint.get("img_size", input_size(info["model_name"]))
     info["accuracy"] = checkpoint.get("best_accuracy", checkpoint.get("final_accuracy"))
     info["epochs"] = checkpoint.get("epochs")
-    model_img_size = checkpoint.get("img_size", IMG_SIZE)
-    info["img_size"] = model_img_size
-    if model_img_size != IMG_SIZE:
-        return fail(
-            f"模型输入尺寸为 {model_img_size}，与界面预处理 {IMG_SIZE} 不一致\n"
-            "请重新训练模型，或把本文件的 IMG_SIZE 改成相同数值"
-        )
+    info["pretrained"] = checkpoint.get("pretrained", False)
 
     try:
-        model = FruitCNN(num_classes=len(class_names))
+        model = build_model(info["model_name"], len(class_names))
         model.load_state_dict(checkpoint["model_state_dict"])
         model.to(device)
         model.eval()
@@ -130,11 +127,11 @@ def load_model(model_path=MODEL_PATH):
         return fail(f"模型加载失败（结构不匹配）：{e}")
 
 
-def predict_topk(model, device, class_names, image, k=3):
+def predict_topk(model, device, class_names, image, k=3, img_size=IMG_SIZE):
     """返回按概率从高到低排序的 [(类别名, 置信度百分比), ...]。"""
     if model is None:
         raise RuntimeError("模型未加载，无法预测")
-    tensor = PREDICT_TRANSFORM(image.convert("RGB")).unsqueeze(0).to(device)
+    tensor = build_transform(img_size)(image.convert("RGB")).unsqueeze(0).to(device)
     with torch.no_grad():
         probs = torch.softmax(model(tensor), dim=1)[0]
     top_k = min(k, len(class_names))
@@ -147,9 +144,9 @@ def predict_topk(model, device, class_names, image, k=3):
     return results
 
 
-def predict_image(model, device, class_names, image):
+def predict_image(model, device, class_names, image, img_size=IMG_SIZE):
     """输入 PIL 图片，返回 (类别名, 置信度百分比)。"""
-    return predict_topk(model, device, class_names, image, k=1)[0]
+    return predict_topk(model, device, class_names, image, k=1, img_size=img_size)[0]
 
 
 def ask_login():
@@ -206,6 +203,9 @@ class FruitClassifierApp:
         self.device = device
         self.class_names = class_names
         self.info = info or {}
+        self.model_name = self.info.get("model_name", "cnn")
+        self.model_key = key_for_path(self.info.get("path", MODEL_PATH))
+        self.img_size = self.info.get("img_size", IMG_SIZE)
         self.current_image = None
         self.current_path = ""
 
@@ -217,6 +217,16 @@ class FruitClassifierApp:
         tk.Label(root, text="水果图像分类系统", font=("Microsoft YaHei", 20, "bold")).pack(pady=(16, 2))
         tk.Label(root, text="选择一张水果图片，模型会自动判断类别", fg="gray",
                  font=("Microsoft YaHei", 10)).pack()
+
+        # 模型切换：各模型权重各自独立，选哪个就用哪个（含 ResNet50 两种训练方式）
+        switch_row = tk.Frame(root)
+        switch_row.pack(pady=(8, 0))
+        tk.Label(switch_row, text="识别模型：", font=("Microsoft YaHei", 10)).pack(side=tk.LEFT)
+        self.model_box = ttk.Combobox(switch_row, values=UI_LABELS,
+                                      state="readonly", width=20, font=("Microsoft YaHei", 10))
+        self.model_box.set(KEY_TO_LABEL.get(self.model_key, KEY_TO_LABEL["cnn"]))
+        self.model_box.pack(side=tk.LEFT)
+        self.model_box.bind("<<ComboboxSelected>>", self.switch_model)
 
         self.image_frame = tk.Frame(root, width=560, height=320, bg="#f5f5f5",
                                     relief="groove", bd=2)
@@ -259,13 +269,37 @@ class FruitClassifierApp:
                                      font=("Microsoft YaHei", 11))
             self.info_label.config(text="界面可正常操作，但需要先训练出模型才能预测")
         else:
-            status = [f"类别：{' / '.join(class_names)}"]
-            if self.info.get("accuracy") is not None:
-                status.append(f"测试准确率：{self.info['accuracy'] * 100:.2f}%")
-            if self.info.get("epochs"):
-                status.append(f"训练轮次：{self.info['epochs']}")
-            status.append(f"模型：{os.path.basename(self.info.get('path', MODEL_PATH))}")
-            self.info_label.config(text="　|　".join(status))
+            self.info_label.config(text=self._status_text())
+
+    def _status_text(self):
+        status = [f"模型：{KEY_TO_LABEL.get(self.model_key, self.model_name)}"]
+        if self.class_names:
+            status.append(f"类别：{' / '.join(self.class_names)}")
+        if self.info.get("accuracy") is not None:
+            status.append(f"测试准确率：{self.info['accuracy'] * 100:.2f}%")
+        if self.info.get("epochs"):
+            status.append(f"训练轮次：{self.info['epochs']}")
+        status.append(f"输入尺寸：{self.img_size}")
+        return "　|　".join(status)
+
+    def switch_model(self, event=None):
+        """切换识别模型：重新加载对应权重，保持当前图片可再次预测。"""
+        label = self.model_box.get()
+        key = LABEL_TO_KEY.get(label, "cnn")
+        model, device, class_names, info, error_message = load_model(KEY_TO_PATH[key], key)
+        if model is None:
+            messagebox.showerror("切换失败", error_message)
+            self.model_box.set(KEY_TO_LABEL.get(self.model_key, KEY_TO_LABEL["cnn"]))
+            return
+        self.model, self.device, self.class_names = model, device, class_names
+        self.info = info
+        self.model_name = info["model_name"]
+        self.model_key = key
+        self.img_size = info["img_size"]
+        self.result_label.config(text="")
+        self.detail_label.config(text="")
+        self.predict_btn.config(state=tk.NORMAL if self.current_image else tk.DISABLED)
+        self.info_label.config(text=self._status_text())
 
     def select_image(self):
         path = filedialog.askopenfilename(
@@ -311,7 +345,7 @@ class FruitClassifierApp:
         self.root.update_idletasks()
         try:
             results = predict_topk(self.model, self.device, self.class_names,
-                                   self.current_image, k=3)
+                                   self.current_image, k=3, img_size=self.img_size)
         except Exception as e:
             self.result_label.config(text=f"预测失败：{e}", fg="#d93025")
             self.detail_label.config(text="")
@@ -333,7 +367,7 @@ class FruitClassifierApp:
         self.result_label.config(text="")
         self.detail_label.config(text="")
         if self.model is not None:
-            self.info_label.config(text=f"类别：{' / '.join(self.class_names)}")
+            self.info_label.config(text=self._status_text())
 
     def on_close(self):
         self.root.destroy()

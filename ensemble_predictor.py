@@ -23,23 +23,25 @@ from torchvision import transforms
 
 from classifier_camera_ui import create_camera
 from classifier_ui import ask_login
-from train_cnn import FruitCNN
+from model_zoo import MEAN, STD, build_model, input_size, normalize_name
 
 TEACHER_PATH = "./models/fruit_classification_model.pth"
 STUDENT_PATH = "./models/distilled_fruit_model.pth"
 
 IMG_SIZE = 128
-MEAN = [0.485, 0.456, 0.406]
-STD = [0.229, 0.224, 0.225]
 PREVIEW_W = 700
 PREVIEW_H = 380
 REFRESH_MS = 30
 
-TRANSFORM = transforms.Compose([
-    transforms.Resize((IMG_SIZE, IMG_SIZE)),
-    transforms.ToTensor(),
-    transforms.Normalize(mean=MEAN, std=STD),
-])
+
+def build_transform(img_size=IMG_SIZE):
+    """各模型的输入尺寸可能不同，预处理必须按各自的尺寸构建。"""
+    return transforms.Compose([
+        transforms.Resize((img_size, img_size)),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=MEAN, std=STD),
+    ])
+
 
 MODE_ENSEMBLE = "集成模型"
 MODE_TEACHER = "教师模型"
@@ -47,39 +49,43 @@ MODE_STUDENT = "学生模型"
 
 
 def load_single_model(path, device):
-    """返回 (model, class_names, accuracy, error_message)。"""
+    """返回 (model, class_names, accuracy, img_size, error_message)。"""
     if not os.path.exists(path):
-        return None, [], None, f"未找到模型文件：{path}"
+        return None, [], None, IMG_SIZE, f"未找到模型文件：{path}"
     try:
         checkpoint = torch.load(path, map_location=device, weights_only=False)
     except Exception as e:
-        return None, [], None, f"模型文件损坏或无权限读取：{path}（{e}）"
+        return None, [], None, IMG_SIZE, f"模型文件损坏或无权限读取：{path}（{e}）"
     if not isinstance(checkpoint, dict) or "model_state_dict" not in checkpoint:
-        return None, [], None, f"{path} 不是有效 checkpoint（缺少 model_state_dict）"
+        return None, [], None, IMG_SIZE, f"{path} 不是有效 checkpoint（缺少 model_state_dict）"
     class_names = checkpoint.get("class_names")
     if not class_names:
-        return None, [], None, f"{path} 缺少 class_names，请重新训练"
+        return None, [], None, IMG_SIZE, f"{path} 缺少 class_names，请重新训练"
 
+    # 结构名与输入尺寸都从 checkpoint 读取，兼容自建 CNN / ResNet18 / AlexNet
+    model_name = normalize_name(checkpoint.get("model_name"))
+    img_size = checkpoint.get("img_size", input_size(model_name))
     try:
-        model = FruitCNN(num_classes=len(class_names))
+        model = build_model(model_name, len(class_names))
         model.load_state_dict(checkpoint["model_state_dict"])
         model.to(device)
         model.eval()
     except Exception as e:
-        return None, [], None, f"{os.path.basename(path)} 加载失败（结构不匹配）：{e}"
+        return None, [], None, img_size, f"{os.path.basename(path)} 加载失败（结构不匹配）：{e}"
 
     accuracy = checkpoint.get(
         "best_test_acc", checkpoint.get("best_accuracy", checkpoint.get("final_accuracy"))
     )
-    return model, list(class_names), accuracy, ""
+    return model, list(class_names), accuracy, img_size, ""
 
 
 def load_ensemble_models(teacher_path=TEACHER_PATH, student_path=STUDENT_PATH):
     """返回 (teacher, student, class_names, info, error_message)。"""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    teacher, teacher_classes, teacher_acc, teacher_err = load_single_model(teacher_path, device)
-    student, student_classes, student_acc, student_err = load_single_model(student_path, device)
-    info = {"device": device, "teacher_acc": teacher_acc, "student_acc": student_acc}
+    teacher, teacher_classes, teacher_acc, teacher_size, teacher_err = load_single_model(teacher_path, device)
+    student, student_classes, student_acc, student_size, student_err = load_single_model(student_path, device)
+    info = {"device": device, "teacher_acc": teacher_acc, "student_acc": student_acc,
+            "teacher_size": teacher_size, "student_size": student_size}
 
     errors = [e for e in (teacher_err, student_err) if e]
     if errors:
@@ -303,16 +309,19 @@ class EnsembleClassifierApp:
 
     def _predict(self, image, source):
         mode = self.mode_var.get()
-        tensor = TRANSFORM(image).unsqueeze(0).to(self.device)
+        rgb = image.convert("RGB")
+        # 教师与学生可能不是同一种网络（输入尺寸不同），各按自己的尺寸预处理
+        tensor_teacher = build_transform(self.info.get("teacher_size", IMG_SIZE))(rgb).unsqueeze(0).to(self.device)
+        tensor_student = build_transform(self.info.get("student_size", IMG_SIZE))(rgb).unsqueeze(0).to(self.device)
         try:
             with torch.no_grad():
                 if mode == MODE_TEACHER:
-                    logits = self.teacher(tensor)
+                    logits = self.teacher(tensor_teacher)
                 elif mode == MODE_STUDENT:
-                    logits = self.student(tensor)
+                    logits = self.student(tensor_student)
                 else:
                     # 先平均 logits，再 softmax（不是两个概率取平均）
-                    logits = (self.teacher(tensor) + self.student(tensor)) / 2.0
+                    logits = (self.teacher(tensor_teacher) + self.student(tensor_student)) / 2.0
                 probs = F.softmax(logits, dim=1)[0]
         except Exception as e:
             self.result_label.config(text=f"预测失败：{e}", fg="#d93025")
