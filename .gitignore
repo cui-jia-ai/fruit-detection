@@ -1,7 +1,5 @@
 # 训练产物
-models/
 model/
-*.pth
 training_history.png
 prediction_*.png
 
