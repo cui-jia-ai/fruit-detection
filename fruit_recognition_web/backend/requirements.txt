@@ -1,0 +1,9 @@
+fastapi>=0.115
+uvicorn[standard]>=0.30
+sqlalchemy>=2.0
+pymysql>=1.1
+python-multipart>=0.0.9
+pillow>=10.0
+# 推理复用训练项目的依赖（已在本机安装）
+torch>=2.0
+torchvision>=0.15
