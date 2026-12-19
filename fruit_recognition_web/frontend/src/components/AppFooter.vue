@@ -10,8 +10,6 @@
         <span>5 个模型可切换</span>
         <span class="dot"></span>
         <span>FastAPI + Vue 3</span>
-        <span class="dot"></span>
-        <span>2026 届毕业设计</span>
       </div>
     </div>
   </footer>

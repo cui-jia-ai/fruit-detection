@@ -10,6 +10,8 @@ const routes = [
   { path: '/camera', name: 'camera', component: () => import('../views/CameraView.vue'), meta: { title: '摄像头识别', auth: true } },
   { path: '/history', name: 'history', component: () => import('../views/HistoryView.vue'), meta: { title: '识别记录', auth: true } },
   { path: '/models', name: 'models', component: () => import('../views/ModelsView.vue'), meta: { title: '模型对比' } },
+  { path: '/compare', name: 'compare', component: () => import('../views/CompareView.vue'), meta: { title: '水果对比' } },
+  { path: '/quiz', name: 'quiz', component: () => import('../views/QuizView.vue'), meta: { title: '知识测验' } },
   { path: '/profile', name: 'profile', component: () => import('../views/ProfileView.vue'), meta: { title: '个人中心', auth: true } },
   {
     path: '/admin',

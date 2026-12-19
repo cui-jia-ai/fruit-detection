@@ -78,6 +78,8 @@
       </section>
     </div>
 
+    <FruitInfoCard v-if="result" :fruit="result.predicted" class="mt-24" />
+
     <section class="card mt-24">
       <h2 class="card-title">拍摄小技巧</h2>
       <div class="grid grid-4 mt-12 tips">
@@ -94,6 +96,7 @@
 import { onMounted, ref } from 'vue'
 import UploadZone from '../components/UploadZone.vue'
 import ProbBars from '../components/ProbBars.vue'
+import FruitInfoCard from '../components/FruitInfoCard.vue'
 import { errorText, modelApi, predictApi } from '../api'
 
 const models = ref([])

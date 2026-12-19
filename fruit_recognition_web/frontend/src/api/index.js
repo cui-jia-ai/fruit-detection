@@ -44,7 +44,8 @@ export const authApi = {
 export const modelApi = {
   list: () => api.get('/models'),
   comparison: () => api.get('/models/comparison'),
-  fruits: () => api.get('/models/fruits')
+  fruits: () => api.get('/models/fruits'),
+  fruitDetail: (name) => api.get(`/models/fruits/${encodeURIComponent(name)}`)
 }
 
 export const predictApi = {

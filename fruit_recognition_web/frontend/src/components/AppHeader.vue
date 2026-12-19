@@ -46,6 +46,8 @@ const links = [
   { to: '/recognize', label: '智能识别' },
   { to: '/camera', label: '摄像头识别' },
   { to: '/history', label: '识别记录' },
+  { to: '/compare', label: '水果对比' },
+  { to: '/quiz', label: '知识测验' },
   { to: '/models', label: '模型对比' }
 ]
 

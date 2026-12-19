@@ -66,6 +66,8 @@
       </section>
     </div>
 
+    <FruitInfoCard v-if="result" :fruit="result.predicted" class="mt-24" />
+
     <section class="card mt-24">
       <h2 class="card-title">摄像头打不开怎么办</h2>
       <ul class="faq">
@@ -80,6 +82,7 @@
 <script setup>
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import ProbBars from '../components/ProbBars.vue'
+import FruitInfoCard from '../components/FruitInfoCard.vue'
 import { errorText, modelApi, predictApi } from '../api'
 
 const video = ref(null)
